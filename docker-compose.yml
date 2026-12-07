@@ -1,0 +1,95 @@
+services:
+  auth-gate:
+    build: ./auth-gate
+    restart: unless-stopped
+    environment:
+      - JELLYFIN_ORIGIN_URL=${JELLYFIN_ORIGIN_URL:-http://host.docker.internal:8096}
+      - LISTEN_HOST=0.0.0.0
+      - LISTEN_PORT=8097
+      - TZ=${TZ:-UTC}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8097/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      - jf_cache_net
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${LISTEN_PORT:-8080}:80"
+    environment:
+      - JELLYFIN_ORIGIN_URL=${JELLYFIN_ORIGIN_URL:-http://host.docker.internal:8096}
+      - CACHE_MAX_SIZE=${CACHE_MAX_SIZE:-900g}
+      - CACHE_INACTIVE=${CACHE_INACTIVE:-90d}
+      - SLICE_SIZE=${SLICE_SIZE:-2m}
+      - NGINX_ENVSUBST_FILTER=^(JELLYFIN_ORIGIN_URL|CACHE_MAX_SIZE|CACHE_INACTIVE|SLICE_SIZE)$
+      - TZ=${TZ:-UTC}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - ${CACHE_HDD_PATH:-./cache/hdd}:/cache/hdd
+      - ${CACHE_SSD_PATH:-./cache/ssd}:/cache/ssd
+      - nginx_logs:/var/log/nginx
+    depends_on:
+      auth-gate:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/_cache_health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      - jf_cache_net
+
+  prewarmer:
+    build: ./prewarmer
+    restart: unless-stopped
+    environment:
+      - JELLYFIN_ORIGIN_URL=${JELLYFIN_ORIGIN_URL:-http://host.docker.internal:8096}
+      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY}
+      - CACHE_PROXY_URL=http://nginx:80
+      - AUTH_GATE_HEALTH_URL=http://auth-gate:8097/health
+      - NGINX_HEALTH_URL=http://nginx:80/_cache_health
+      - CACHE_HDD_DIR=/cache/hdd/jellyfin-media
+      - CACHE_SSD_DIR=/cache/ssd/jellyfin-ssd
+      - CACHE_HDD_MOUNT=/cache/hdd
+      - CACHE_MAX_SIZE=${CACHE_MAX_SIZE:-900g}
+      - SLICE_SIZE=${SLICE_SIZE:-2m}
+      - INCLUDE_LIBRARIES=${INCLUDE_LIBRARIES:-Movies,4K Movies}
+      - PREWARM_SCHEDULE_UTC=${PREWARM_SCHEDULE_UTC:-08:00}
+      - PREWARM_MINUTES=${PREWARM_MINUTES:-20}
+      - RATE_MBPS=${RATE_MBPS:-16}
+      - MAX_GIB=${MAX_GIB:-25}
+      - MAX_MINUTES=${MAX_MINUTES:-210}
+      - MIN_FREE_GIB=${MIN_FREE_GIB:-80}
+      - TZ=${TZ:-UTC}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${CACHE_HDD_PATH:-./cache/hdd}:/cache/hdd:ro
+      - ${CACHE_SSD_PATH:-./cache/ssd}:/cache/ssd:ro
+      - nginx_logs:/var/log/nginx:ro
+      - prewarm_state:/var/lib/jellyfin-cache
+    depends_on:
+      auth-gate:
+        condition: service_healthy
+      nginx:
+        condition: service_healthy
+    networks:
+      - jf_cache_net
+
+volumes:
+  nginx_logs:
+  prewarm_state:
+
+networks:
+  jf_cache_net:
+    driver: bridge

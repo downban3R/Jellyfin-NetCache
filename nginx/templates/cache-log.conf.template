@@ -1,0 +1,24 @@
+# Sanitized Jellyfin cache log format (no raw $request, no query strings, no credentials)
+log_format jellyfin_cache '$time_local | $upstream_cache_status | $status | $body_bytes_sent bytes | rt=$request_time urt=$upstream_response_time | $request_method $uri | item=$jf_item_canon ms=$jf_ms_resolved ver=$jf_cache_ver slice=$slice_range';
+
+# Determine whether a /Videos/.../stream request is eligible for Direct Play caching
+# 0 = cacheable (static=true / Static=true), 1 = bypass (Direct Stream / Remux / Transcode)
+map "$uri|$arg_static|$arg_Static" $jf_dp_bypass {
+    default 1;
+    ~*\|true\| 0;
+    ~*\|true$ 0;
+}
+
+# Extract query-string API token without forwarding raw $args or client-supplied UserId
+map "$arg_ApiKey:$arg_api_key" $jf_query_token {
+    default "";
+    ~^([^:]+): $1;
+    ~^:(.+)$ $1;
+}
+
+# Extract requested MediaSourceId (case-insensitive param name)
+map "$arg_mediaSourceId:$arg_MediaSourceId" $jf_req_ms_raw {
+    default "";
+    ~^([^:]+): $1;
+    ~^:(.+)$ $1;
+}

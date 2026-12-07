@@ -1,0 +1,193 @@
+proxy_cache_path /cache/ssd/jellyfin-auth levels=1:2 keys_zone=jellyfin_auth:20m max_size=50m inactive=10m use_temp_path=off;
+proxy_cache_path /cache/ssd/jellyfin-ssd levels=1:2 keys_zone=jellyfin_ssd:50m max_size=50g inactive=14d use_temp_path=off;
+proxy_cache_path /cache/hdd/jellyfin-media levels=1:2 keys_zone=jellyfin_hdd:100m max_size=${CACHE_MAX_SIZE} inactive=${CACHE_INACTIVE} use_temp_path=off;
+
+upstream jellyfin_auth_gate {
+    server auth-gate:8097;
+    keepalive 16;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name _;
+
+    set $jf_item_canon "-";
+    set $jf_ms_resolved "-";
+    set $jf_cache_ver "-";
+
+    access_log /var/log/nginx/jellyfin-cache.log jellyfin_cache;
+
+    client_max_body_size 20M;
+
+    gzip on;
+    gzip_proxied any;
+    gzip_types application/json application/javascript text/css text/plain;
+
+    # Lightweight health endpoint for Docker healthcheck and jf-cache-status
+    location = /_cache_health {
+        access_log off;
+        add_header Content-Type text/plain;
+        return 200 "ok\n";
+    }
+
+    # Internal per-item authorization & authoritative ETag version resolver
+    # Never trusts client-supplied UserId; enforces Jellyfin library & parental permissions
+    location = /_jellyfin_auth {
+        internal;
+        proxy_pass http://jellyfin_auth_gate/auth;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Range "";
+        proxy_set_header If-Range "";
+        proxy_set_header X-JF-Item-Id $jf_item_id;
+        proxy_set_header X-JF-Media-Source $jf_req_ms_raw;
+        proxy_set_header X-JF-Query-Token $jf_query_token;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Emby-Authorization $http_x_emby_authorization;
+        proxy_set_header X-Emby-Token $http_x_emby_token;
+
+        proxy_cache jellyfin_auth;
+        proxy_cache_key "auth|$auth_token|$jf_item_id|$jf_req_ms_raw";
+        proxy_cache_valid 200 5m;
+        proxy_cache_valid 401 403 10s;
+        proxy_ignore_headers Cache-Control Expires Set-Cookie;
+        proxy_read_timeout 15s;
+    }
+
+    # Bypass passthrough for non-static /stream requests (Direct Stream / Remux / Progressive Transcode)
+    location @jellyfin_passthrough {
+        proxy_pass ${JELLYFIN_ORIGIN_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        add_header X-Cache-Status "BYPASS" always;
+    }
+
+    # Tier 2 (HDD): Direct Play byte-range slice cache
+    # Only caches static=true / Static=true; normalizes UUID, MediaSourceId, and ETag version
+    location ~* ^/Videos/(?<jf_item_id>[^/]+)/stream(\.[^/]+)?$ {
+        error_page 418 = @jellyfin_passthrough;
+        if ($jf_dp_bypass = 1) {
+            return 418;
+        }
+
+        set $auth_token "$http_authorization|$http_x_emby_authorization|$http_x_emby_token|$jf_query_token";
+        auth_request /_jellyfin_auth;
+        auth_request_set $jf_item_canon $upstream_http_x_jf_item_id;
+        auth_request_set $jf_ms_resolved $upstream_http_x_jf_media_source;
+        auth_request_set $jf_cache_ver $upstream_http_x_jf_cache_version;
+
+        aio threads;
+        slice ${SLICE_SIZE};
+        proxy_cache jellyfin_hdd;
+        proxy_cache_key "dp|$jf_item_canon|$jf_ms_resolved|$jf_cache_ver|$slice_range";
+        proxy_cache_valid 200 206 ${CACHE_INACTIVE};
+        proxy_cache_lock on;
+        proxy_cache_lock_timeout 30s;
+        proxy_cache_lock_age 30s;
+        proxy_cache_use_stale error timeout updating;
+        proxy_ignore_headers Cache-Control Expires Set-Cookie;
+
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Range $slice_range;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        add_header X-Cache-Status $upstream_cache_status always;
+        add_header X-Cache-Version $jf_cache_ver always;
+        proxy_pass ${JELLYFIN_ORIGIN_URL};
+    }
+
+    # Transcoded HLS segments: BYPASS cache by design (unsafe to share across client profiles)
+    location ~* ^/videos/[^/]+/hls1/.+\.(ts|mp4|m4s)$ {
+        proxy_pass ${JELLYFIN_ORIGIN_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        add_header X-Cache-Status "BYPASS" always;
+    }
+
+    # Tier 1 (SSD): Posters, backdrops, and images
+    location ~* ^/Items/[^/]+/Images {
+        proxy_cache jellyfin_ssd;
+        proxy_cache_key "$uri?$args";
+        proxy_cache_valid 200 14d;
+        proxy_ignore_headers Cache-Control Expires Set-Cookie;
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        add_header X-Cache-Status $upstream_cache_status always;
+        proxy_pass ${JELLYFIN_ORIGIN_URL};
+    }
+
+    # Tier 1 (SSD): Jellyfin web UI bundles (JS, CSS, fonts)
+    location /web/ {
+        proxy_cache jellyfin_ssd;
+        proxy_cache_valid 200 7d;
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        add_header X-Cache-Status $upstream_cache_status always;
+        proxy_pass ${JELLYFIN_ORIGIN_URL};
+    }
+
+    # WebSockets for Jellyfin live updates and sync
+    location /socket {
+        proxy_pass ${JELLYFIN_ORIGIN_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Default API and HLS playlists (.m3u8)
+    location / {
+        proxy_pass ${JELLYFIN_ORIGIN_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

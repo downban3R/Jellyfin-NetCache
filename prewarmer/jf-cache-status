@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""
+jf-cache-status: Strictly read-only status CLI for the Dockerized Jellyfin VPS NGINX Cache.
+- Uses Python 3 standard library only.
+- Opens SQLite in strict read-only URI mode (?mode=ro).
+- Tests prewarm.lock with O_RDONLY + non-blocking flock (never creates/truncates).
+- Checks service health via HTTP /health endpoints (no systemctl required).
+- Supports rotated NGINX logs (jellyfin-cache.log, .1, .gz) across rolling --hours windows.
+- Never prints API keys, auth tokens, or credentials.
+"""
+import argparse
+import datetime
+import fcntl
+import glob
+import gzip
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import shutil
+import sqlite3
+import ssl
+import sys
+import urllib.parse
+
+STATE_DIR = os.environ.get("PREWARM_STATE_DIR", "/var/lib/jellyfin-cache")
+DB_PATH = os.path.join(STATE_DIR, "prewarm.db")
+LOCK_PATH = os.path.join(STATE_DIR, "prewarm.lock")
+
+ORIGIN_URL = os.environ.get("JELLYFIN_ORIGIN_URL", "http://host.docker.internal:8096").rstrip("/")
+AUTH_GATE_HEALTH_URL = os.environ.get("AUTH_GATE_HEALTH_URL", "http://auth-gate:8097/health")
+NGINX_HEALTH_URL = os.environ.get("NGINX_HEALTH_URL", "http://nginx:80/_cache_health")
+
+HDD_MOUNT = os.environ.get("CACHE_HDD_MOUNT", "/cache/hdd")
+HDD_CACHE_DIR = os.environ.get("CACHE_HDD_DIR", "/cache/hdd/jellyfin-media")
+SSD_CACHE_DIR = os.environ.get("CACHE_SSD_DIR", "/cache/ssd/jellyfin-ssd")
+LOG_DIR = os.environ.get("NGINX_LOG_DIR", "/var/log/nginx")
+LOG_BASENAME = "jellyfin-cache.log"
+
+KEYS_ZONE_CAPACITY = 800_000
+SAFE_VER_RE = re.compile(r"[^0-9A-Za-z._-]")
+NGINX_TS_FMT = "%d/%b/%Y:%H:%M:%S %z"
+
+
+def norm_uuid(val: str) -> str:
+    return (val or "").replace("-", "").strip().lower()
+
+
+def sanitize_ver(raw_ver: str) -> str:
+    return SAFE_VER_RE.sub("", str(raw_ver or ""))[:64] or "0"
+
+
+def parse_size_bytes(val: str, default: int) -> int:
+    if not val:
+        return default
+    s = val.strip().lower()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([kmgt]?)(i?b)?$", s)
+    if not m:
+        return default
+    num = float(m.group(1))
+    unit = m.group(2)
+    mult = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}[unit]
+    return int(num * mult)
+
+
+def open_conn(base_url: str, timeout: float = 5.0):
+    parsed = urllib.parse.urlparse(base_url)
+    host = parsed.hostname
+    if parsed.scheme == "https":
+        port = parsed.port or 443
+        ctx = ssl._create_unverified_context()
+        return http.client.HTTPSConnection(host, port, context=ctx, timeout=timeout), parsed.path or "/"
+    port = parsed.port or 80
+    return http.client.HTTPConnection(host, port, timeout=timeout), parsed.path or "/"
+
+
+def check_http_health(url: str) -> str:
+    try:
+        conn, path = open_conn(url, timeout=3.0)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            resp.read(128)
+            st = resp.status
+            resp.close()
+            return "healthy" if 200 <= st < 300 else f"unhealthy (HTTP {st})"
+        finally:
+            conn.close()
+    except Exception:
+        return "unreachable"
+
+
+def get_service_status():
+    lock_state = "IDLE"
+    if os.path.exists(LOCK_PATH):
+        fd = None
+        try:
+            fd = os.open(LOCK_PATH, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                lock_state = "IDLE"
+            except BlockingIOError:
+                lock_state = "RUNNING"
+        except OSError:
+            lock_state = "UNKNOWN"
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    return {
+        "nginx": check_http_health(NGINX_HEALTH_URL),
+        "auth_gate": check_http_health(AUTH_GATE_HEALTH_URL),
+        "prewarm_schedule_utc": os.environ.get("PREWARM_SCHEDULE_UTC", "08:00"),
+        "prewarm_lock": lock_state,
+    }
+
+
+def scan_dir_stats(root_dir: str):
+    if not os.path.isdir(root_dir):
+        return None, None
+    total_bytes = 0
+    file_count = 0
+    stack = [root_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total_bytes += entry.stat(follow_symlinks=False).st_size
+                            file_count += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total_bytes, file_count
+
+
+def get_storage_status(fast: bool, max_cache_bytes: int):
+    max_cache_gib = round(max_cache_bytes / (1024**3), 2)
+    du = shutil.disk_usage(HDD_MOUNT) if os.path.exists(HDD_MOUNT) else None
+    res = {
+        "mount": HDD_MOUNT,
+        "mount_total_gib": round(du.total / (1024**3), 2) if du else None,
+        "mount_used_gib": round(du.used / (1024**3), 2) if du else None,
+        "mount_avail_gib": round(du.free / (1024**3), 2) if du else None,
+        "mount_used_pct": round((du.used / du.total) * 100.0, 2) if (du and du.total) else None,
+        "max_size_gib": max_cache_gib,
+        "keys_zone_capacity": KEYS_ZONE_CAPACITY,
+        "fast_mode": fast,
+    }
+    if not fast:
+        hdd_b, hdd_cnt = scan_dir_stats(HDD_CACHE_DIR)
+        ssd_b, ssd_cnt = scan_dir_stats(SSD_CACHE_DIR)
+        res["hdd_cache_bytes"] = hdd_b
+        res["hdd_cache_gib"] = round(hdd_b / (1024**3), 2) if hdd_b is not None else None
+        res["hdd_cache_pct_of_max"] = round((hdd_b / max_cache_bytes) * 100.0, 2) if (hdd_b is not None and max_cache_bytes) else None
+        res["hdd_slice_files"] = hdd_cnt
+        res["keys_zone_used_pct"] = round((hdd_cnt / KEYS_ZONE_CAPACITY) * 100.0, 2) if hdd_cnt is not None else None
+        res["ssd_cache_mib"] = round(ssd_b / (1024**2), 2) if ssd_b is not None else None
+        res["ssd_cache_files"] = ssd_cnt
+    else:
+        for k in ("hdd_cache_bytes", "hdd_cache_gib", "hdd_cache_pct_of_max", "hdd_slice_files",
+                  "keys_zone_used_pct", "ssd_cache_mib", "ssd_cache_files"):
+            res[k] = None
+    return res
+
+
+def jf_get_json(path: str, api_key: str, timeout: float = 5.0):
+    conn, prefix = open_conn(ORIGIN_URL, timeout=timeout)
+    try:
+        conn.request("GET", prefix.rstrip("/") + path, headers={"Authorization": f'MediaBrowser Token="{api_key}"'})
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status}")
+        return json.loads(body)
+    finally:
+        conn.close()
+
+
+def read_sqlite_state():
+    probes = {}
+    runs = []
+    if not os.path.exists(DB_PATH):
+        return probes, runs, "missing"
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        for row in conn.execute(
+            "SELECT item_id, ms_id, etag, file_size, duration_sec, pos_20m, probe_method, probed_at FROM probe_cache"
+        ):
+            probes[(row[0], row[1], row[2])] = {
+                "file_size": row[3],
+                "duration_sec": row[4],
+                "pos_20m": row[5],
+                "probe_method": row[6],
+                "probed_at": row[7],
+            }
+        for row in conn.execute(
+            """SELECT id, timestamp, mode, movies_checked, slices_skipped_disk,
+                      slices_fetched, bytes_fetched, paused_for_playback_sec, stopped_reason, errors
+               FROM run_history ORDER BY id DESC LIMIT 5"""
+        ):
+            runs.append({
+                "id": row[0],
+                "timestamp": row[1],
+                "mode": row[2],
+                "movies_checked": row[3],
+                "slices_skipped_disk": row[4],
+                "slices_fetched": row[5],
+                "bytes_fetched": row[6],
+                "fetched_mib": round(row[6] / (1024**2), 2),
+                "paused_sec": row[7],
+                "stopped_reason": row[8],
+                "errors": row[9],
+            })
+        return probes, runs, "ok"
+    except Exception as e:
+        return probes, runs, f"error:{e}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def compute_target_slices(file_size: int, pos_target: int, slice_size: int):
+    if file_size <= 0:
+        return []
+    last_slice = (file_size - 1) // slice_size
+    end_slice = min(last_slice, math.ceil(pos_target / slice_size) + 1)
+    slices = set(range(0, end_slice + 1))
+    slices.add(max(0, last_slice - 1))
+    slices.add(last_slice)
+    return sorted(slices)
+
+
+def slice_on_disk(item_id: str, ms_id: str, cache_ver: str, sidx: int, slice_size: int) -> bool:
+    s_start = sidx * slice_size
+    s_end_unclamped = s_start + slice_size - 1
+    key = f"dp|{item_id}|{ms_id}|{cache_ver}|bytes={s_start}-{s_end_unclamped}"
+    md5 = hashlib.md5(key.encode("utf-8")).hexdigest()
+    p = os.path.join(HDD_CACHE_DIR, md5[-1], md5[-3:-1], md5)
+    try:
+        return os.path.exists(p) and os.path.getsize(p) > 0
+    except OSError:
+        return False
+
+
+def get_catalog_and_sessions(api_key: str, probes: dict, slice_size: int, target_seconds: float, wanted_libs: list):
+    result = {
+        "origin_reachable": False,
+        "origin_error": None,
+        "libraries": [],
+        "active_sessions": [],
+        "summary": None,
+        "movies": [],
+    }
+    if not api_key or api_key == "CHANGE_ME_JELLYFIN_API_KEY":
+        result["origin_error"] = "JELLYFIN_API_KEY_not_configured"
+        return result
+
+    try:
+        sessions = jf_get_json("/Sessions", api_key, timeout=5.0)
+        result["origin_reachable"] = True
+        for s in sessions:
+            npi = s.get("NowPlayingItem")
+            if npi:
+                ps = s.get("PlayState") or {}
+                result["active_sessions"].append({
+                    "client": s.get("Client", "?"),
+                    "item": npi.get("Name", "?"),
+                    "play_method": ps.get("PlayMethod", "?"),
+                    "is_paused": bool(ps.get("IsPaused", False)),
+                })
+    except Exception as e:
+        result["origin_error"] = str(e)
+        return result
+
+    try:
+        vfolders = jf_get_json("/Library/VirtualFolders", api_key, timeout=5.0)
+        wanted_lower = {w.strip().lower() for w in wanted_libs if w.strip()}
+        matched_libs = []
+        avail = []
+        for vf in vfolders:
+            name = vf.get("Name", "")
+            lid = vf.get("ItemId", "")
+            avail.append(name)
+            if name.strip().lower() in wanted_lower and lid:
+                matched_libs.append((name, lid))
+        if not matched_libs:
+            result["origin_error"] = f"No libraries matched {wanted_libs}; available: {avail}"
+            return result
+        result["libraries"] = [n for n, _ in matched_libs]
+
+        movies_by_id = {}
+        for lib_name, lib_id in matched_libs:
+            start = 0
+            limit = 100
+            while True:
+                data = jf_get_json(
+                    f"/Items?ParentId={lib_id}&Recursive=true&IncludeItemTypes=Movie"
+                    f"&Fields=MediaSources,Etag,RunTimeTicks&StartIndex={start}&Limit={limit}",
+                    api_key,
+                    timeout=5.0,
+                )
+                items = data.get("Items") or []
+                for it in items:
+                    iid = norm_uuid(it.get("Id", ""))
+                    if iid and iid not in movies_by_id:
+                        it["_lib_name"] = lib_name
+                        movies_by_id[iid] = it
+                start += len(items)
+                if not items or start >= data.get("TotalRecordCount", 0):
+                    break
+    except Exception as e:
+        result["origin_error"] = f"catalog_fetch_failed:{e}"
+        return result
+
+    fully_warmed = partially_warmed = unwarmed = unprobed = 0
+    total_target_slices = total_on_disk_slices = total_warmed_bytes = total_missing_bytes = 0
+    movie_rows = []
+
+    for it in movies_by_id.values():
+        iid = norm_uuid(it.get("Id", ""))
+        srcs = it.get("MediaSources") or []
+        if not srcs:
+            continue
+        ms = srcs[0]
+        ms_id = norm_uuid(ms.get("Id") or iid)
+        raw_ver = ms.get("ETag") or it.get("Etag") or str(ms.get("Size", "0"))
+        cache_ver = sanitize_ver(raw_ver)
+        size = int(ms.get("Size") or 0)
+        ticks = ms.get("RunTimeTicks") or it.get("RunTimeTicks") or 0
+        dur_s = ticks / 1e7 if ticks else 0.0
+        bitrate = int(ms.get("Bitrate") or 0)
+
+        p = probes.get((iid, ms_id, cache_ver))
+        if p and p["file_size"] == size:
+            pos_target = int(p["pos_20m"])
+            probe_method = p["probe_method"]
+        else:
+            unprobed += 1
+            probe_method = "est_unprobed"
+            if dur_s > 0 and dur_s <= target_seconds:
+                pos_target = size
+            elif bitrate > 0:
+                pos_target = min(size, int((bitrate / 8.0) * target_seconds * 1.35))
+            elif dur_s > 0:
+                pos_target = min(size, int(size * (target_seconds / dur_s) * 1.35))
+            else:
+                pos_target = size
+
+        target_slices = compute_target_slices(size, pos_target, slice_size)
+        on_disk = sum(1 for sidx in target_slices if slice_on_disk(iid, ms_id, cache_ver, sidx, slice_size))
+        target_cnt = len(target_slices)
+        missing_cnt = target_cnt - on_disk
+        pct = round((on_disk / target_cnt) * 100.0, 1) if target_cnt else 0.0
+
+        if target_cnt > 0 and on_disk == target_cnt:
+            fully_warmed += 1
+        elif on_disk > 0:
+            partially_warmed += 1
+        else:
+            unwarmed += 1
+
+        total_target_slices += target_cnt
+        total_on_disk_slices += on_disk
+        total_warmed_bytes += on_disk * slice_size
+        total_missing_bytes += missing_cnt * slice_size
+
+        movie_rows.append({
+            "name": it.get("Name", iid),
+            "library": it["_lib_name"],
+            "item_id": iid,
+            "size_gib": round(size / (1024**3), 2),
+            "probe_method": probe_method,
+            "warm_pct": pct,
+            "on_disk_slices": on_disk,
+            "target_slices": target_cnt,
+            "missing_mib": round((missing_cnt * slice_size) / (1024**2), 1),
+        })
+
+    movie_rows.sort(key=lambda r: (-r["warm_pct"], r["size_gib"], r["name"].lower()))
+    result["movies"] = movie_rows
+    result["summary"] = {
+        "total_movies": len(movie_rows),
+        "fully_warmed": fully_warmed,
+        "partially_warmed": partially_warmed,
+        "unwarmed": unwarmed,
+        "unprobed": unprobed,
+        "total_target_slices": total_target_slices,
+        "total_on_disk_slices": total_on_disk_slices,
+        "overall_warm_pct": round((total_on_disk_slices / total_target_slices) * 100.0, 2) if total_target_slices else 0.0,
+        "warmed_gib": round(total_warmed_bytes / (1024**3), 2),
+        "missing_gib": round(total_missing_bytes / (1024**3), 2),
+    }
+    return result
+
+
+def discover_log_files(cutoff: datetime.datetime):
+    """Find active + rotated jellyfin-cache.log* files (plain and .gz) modified near/after cutoff."""
+    pattern = os.path.join(LOG_DIR, f"{LOG_BASENAME}*")
+    candidates = []
+    cutoff_epoch = cutoff.timestamp() - 3600  # 1h grace for rotation timestamp skew
+    for path in glob.glob(pattern):
+        if not os.path.isfile(path):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if mtime >= cutoff_epoch or os.path.basename(path) == LOG_BASENAME:
+            candidates.append((mtime, path))
+    candidates.sort(key=lambda x: x[0])
+    return [p for _, p in candidates]
+
+
+def parse_nginx_logs(hours: float):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cutoff = now - datetime.timedelta(hours=hours)
+    log_files = discover_log_files(cutoff)
+
+    stats = {
+        "log_files_scanned": [os.path.basename(p) for p in log_files],
+        "window_hours": hours,
+        "lines_scanned": 0,
+        "video_requests": 0,
+        "counts": {"HIT": 0, "MISS": 0, "BYPASS": 0, "STALE_OTHER": 0, "AUTH_REJECT": 0, "OTHER": 0},
+        "bytes": {"HIT": 0, "MISS": 0, "BYPASS": 0, "STALE_OTHER": 0, "OTHER": 0},
+        "request_hit_ratio_pct": None,
+        "byte_hit_ratio_pct": None,
+        "origin_bandwidth_saved_mib": 0.0,
+        "origin_bandwidth_saved_gib": 0.0,
+    }
+
+    for path in log_files:
+        opener = gzip.open if path.endswith(".gz") else open
+        try:
+            with opener(path, "rt", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    stats["lines_scanned"] += 1
+                    parts = [p.strip() for p in line.split(" | ")]
+                    if len(parts) < 6:
+                        continue
+                    req = parts[5]
+                    if "/videos/" not in req.lower():
+                        continue
+                    try:
+                        ts = datetime.datetime.strptime(parts[0], NGINX_TS_FMT)
+                    except ValueError:
+                        continue
+                    if ts < cutoff:
+                        continue
+
+                    stats["video_requests"] += 1
+                    cstatus = parts[1].upper()
+                    http_code = parts[2]
+                    b_tok = parts[3].split()[0] if parts[3] else "0"
+                    nbytes = int(b_tok) if b_tok.isdigit() else 0
+
+                    if http_code in ("401", "403"):
+                        stats["counts"]["AUTH_REJECT"] += 1
+                    elif cstatus == "HIT":
+                        stats["counts"]["HIT"] += 1
+                        stats["bytes"]["HIT"] += nbytes
+                    elif cstatus == "MISS":
+                        stats["counts"]["MISS"] += 1
+                        stats["bytes"]["MISS"] += nbytes
+                    elif cstatus == "BYPASS":
+                        stats["counts"]["BYPASS"] += 1
+                        stats["bytes"]["BYPASS"] += nbytes
+                    elif cstatus in ("STALE", "UPDATING", "EXPIRED", "REVALIDATED"):
+                        stats["counts"]["STALE_OTHER"] += 1
+                        stats["bytes"]["STALE_OTHER"] += nbytes
+                    else:
+                        stats["counts"]["OTHER"] += 1
+                        stats["bytes"]["OTHER"] += nbytes
+        except OSError:
+            continue
+
+    hm_req = stats["counts"]["HIT"] + stats["counts"]["MISS"]
+    if hm_req > 0:
+        stats["request_hit_ratio_pct"] = round((stats["counts"]["HIT"] / hm_req) * 100.0, 2)
+    hm_bytes = stats["bytes"]["HIT"] + stats["bytes"]["MISS"]
+    if hm_bytes > 0:
+        stats["byte_hit_ratio_pct"] = round((stats["bytes"]["HIT"] / hm_bytes) * 100.0, 2)
+
+    stats["origin_bandwidth_saved_mib"] = round(stats["bytes"]["HIT"] / (1024**2), 2)
+    stats["origin_bandwidth_saved_gib"] = round(stats["bytes"]["HIT"] / (1024**3), 3)
+    return stats
+
+
+def print_dashboard(report: dict, show_movies: bool):
+    svc = report["services"]
+    st = report["storage"]
+    cat = report["catalog"]
+    runs = report["recent_runs"]
+    lg = report["nginx_logs"]
+
+    print("=========================================================================")
+    print(f" JELLYFIN VPS CACHE STATUS  ({report['generated_at_utc']})")
+    print("=========================================================================")
+
+    print("\n[1] SERVICES & SCHEDULE")
+    print(f"  nginx                     : {svc['nginx']}")
+    print(f"  auth-gate                 : {svc['auth_gate']}")
+    print(f"  Daily prewarm schedule    : {svc['prewarm_schedule_utc']} UTC (non-persistent)")
+    print(f"  jf-prewarm lock state     : {svc['prewarm_lock']}")
+
+    print("\n[2] STORAGE & CACHE ZONE")
+    if st["mount_total_gib"] is not None:
+        print(f"  Mount {st['mount']:14s}      : {st['mount_used_gib']:.2f} / {st['mount_total_gib']:.2f} GiB used ({st['mount_used_pct']:.1f}%), {st['mount_avail_gib']:.2f} GiB avail")
+    if st["fast_mode"]:
+        print("  HDD cache dir scan        : skipped (--fast)")
+        print("  SSD cache dir scan        : skipped (--fast)")
+    elif st["hdd_cache_gib"] is not None:
+        print(f"  HDD cache (jellyfin_hdd)  : {st['hdd_cache_gib']:.2f} / {st['max_size_gib']:.0f} GiB max ({st['hdd_cache_pct_of_max']:.2f}%)")
+        print(f"  HDD slice files           : {st['hdd_slice_files']:,} / ~{st['keys_zone_capacity']:,} keys_zone cap ({st['keys_zone_used_pct']:.2f}%)")
+        if st["ssd_cache_mib"] is not None:
+            print(f"  SSD cache (jellyfin_ssd)  : {st['ssd_cache_mib']:.2f} MiB ({st['ssd_cache_files']:,} files)")
+
+    print("\n[3] CATALOG PREWARM COVERAGE")
+    if not cat["origin_reachable"]:
+        print(f"  Origin unreachable ({cat['origin_error']}) — catalog coverage skipped.")
+    elif cat["origin_error"]:
+        print(f"  Error: {cat['origin_error']}")
+    elif cat["summary"]:
+        s = cat["summary"]
+        print(f"  Libraries                 : {', '.join(cat['libraries'])}")
+        print(f"  Movies                    : {s['total_movies']} total | {s['fully_warmed']} full (100%) | {s['partially_warmed']} partial | {s['unwarmed']} unwarmed (unprobed={s['unprobed']})")
+        print(f"  Target slices             : {s['total_on_disk_slices']:,} / {s['total_target_slices']:,} on disk ({s['overall_warm_pct']:.2f}%)")
+        print(f"  Target footprint          : {s['warmed_gib']:.2f} GiB warmed | {s['missing_gib']:.2f} GiB remaining")
+        if cat["active_sessions"]:
+            print(f"  Active playback sessions  : {len(cat['active_sessions'])}")
+            for ses in cat["active_sessions"]:
+                pflag = "PAUSED" if ses["is_paused"] else "PLAYING"
+                print(f"    - {ses['item']} [{ses['play_method']}, {pflag}, client={ses['client']}]")
+        else:
+            print("  Active playback sessions  : 0")
+
+        if show_movies:
+            print("\n  Per-Movie Prewarm Breakdown:")
+            print(f"  {'Movie':36s} {'Library':10s} {'Size':>8s} {'Warm%':>6s} {'Slices':>13s} {'Missing':>11s}")
+            print("  " + "-" * 88)
+            for m in cat["movies"]:
+                sl = f"{m['on_disk_slices']}/{m['target_slices']}"
+                print(
+                    f"  {m['name'][:36]:36s} {m['library'][:10]:10s} "
+                    f"{m['size_gib']:6.2f}G {m['warm_pct']:5.1f}% {sl:>13s} {m['missing_mib']:8.1f} MiB"
+                )
+
+    print(f"\n[4] RECENT PREWARM RUNS (prewarm.db: {report['db_status']})")
+    if not runs:
+        print("  No runs recorded.")
+    else:
+        print(f"  {'ID':>3s} {'Timestamp (UTC)':20s} {'Mode':8s} {'Mov':>3s} {'Fetched':>11s} {'Slices':>7s} {'Skip':>6s} {'Pause':>6s} {'Reason':10s} {'Err':>3s}")
+        for r in runs:
+            ts_short = r["timestamp"][:19].replace("T", " ")
+            print(
+                f"  {r['id']:3d} {ts_short:20s} {r['mode']:8s} {r['movies_checked']:3d} "
+                f"{r['fetched_mib']:8.2f}MiB {r['slices_fetched']:7d} {r['slices_skipped_disk']:6d} "
+                f"{r['paused_sec']:5.1f}s {r['stopped_reason'][:10]:10s} {r['errors']:3d}"
+            )
+
+    files_desc = ", ".join(lg["log_files_scanned"]) if lg["log_files_scanned"] else "none"
+    print(f"\n[5] NGINX VIDEO CACHE STATS (last {lg['window_hours']:g}h — files: {files_desc})")
+    c = lg["counts"]
+    b = lg["bytes"]
+    r_ratio = f"{lg['request_hit_ratio_pct']:.2f}%" if lg["request_hit_ratio_pct"] is not None else "N/A"
+    b_ratio = f"{lg['byte_hit_ratio_pct']:.2f}%" if lg["byte_hit_ratio_pct"] is not None else "N/A"
+    print(f"  Video requests in window  : {lg['video_requests']:,} (scanned {lg['lines_scanned']:,} log lines)")
+    print(f"  HIT                       : {c['HIT']:,} reqs ({b['HIT']/1024**2:.2f} MiB)")
+    print(f"  MISS                      : {c['MISS']:,} reqs ({b['MISS']/1024**2:.2f} MiB)")
+    print(f"  BYPASS                    : {c['BYPASS']:,} reqs ({b['BYPASS']/1024**2:.2f} MiB)")
+    print(f"  STALE/UPDATING/EXPIRED    : {c['STALE_OTHER']:,} reqs ({b['STALE_OTHER']/1024**2:.2f} MiB)")
+    print(f"  401/403 Auth Rejections   : {c['AUTH_REJECT']:,} reqs")
+    print(f"  Request HIT ratio         : {r_ratio}  (HIT / (HIT + MISS))")
+    print(f"  Byte HIT ratio            : {b_ratio}  (HIT_bytes / (HIT_bytes + MISS_bytes))")
+    print(f"  Origin bandwidth saved    : {lg['origin_bandwidth_saved_mib']:.2f} MiB ({lg['origin_bandwidth_saved_gib']:.3f} GiB)")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Strictly read-only Jellyfin VPS cache status CLI.")
+    p.add_argument("--movies", action="store_true", help="Include per-movie prewarm table")
+    p.add_argument("--fast", action="store_true", help="Skip full HDD/SSD directory scans")
+    p.add_argument("--hours", type=float, default=24.0, help="NGINX log lookback window in hours (default: 24)")
+    p.add_argument("--json", action="store_true", help="Output structured JSON")
+    args = p.parse_args()
+
+    api_key = os.environ.get("JELLYFIN_API_KEY", "").strip()
+    slice_size = parse_size_bytes(os.environ.get("SLICE_SIZE", "2m"), 2 * 1024 * 1024)
+    max_cache_bytes = parse_size_bytes(os.environ.get("CACHE_MAX_SIZE", "900g"), 900 * (1024**3))
+    target_seconds = float(os.environ.get("PREWARM_MINUTES", "20")) * 60.0
+    wanted_libs = [x.strip() for x in os.environ.get("INCLUDE_LIBRARIES", "Movies,4K Movies").split(",") if x.strip()]
+
+    probes, runs, db_status = read_sqlite_state()
+    report = {
+        "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "services": get_service_status(),
+        "storage": get_storage_status(fast=args.fast, max_cache_bytes=max_cache_bytes),
+        "db_status": db_status,
+        "catalog": get_catalog_and_sessions(api_key, probes, slice_size, target_seconds, wanted_libs),
+        "recent_runs": runs,
+        "nginx_logs": parse_nginx_logs(hours=args.hours),
+    }
+
+    if args.json:
+        if not args.movies and report["catalog"].get("movies"):
+            report["catalog"] = {k: v for k, v in report["catalog"].items() if k != "movies"}
+        print(json.dumps(report, indent=2))
+    else:
+        print_dashboard(report, show_movies=args.movies)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
